@@ -183,10 +183,10 @@ python3 -m py_compile src/airgap/cli.py
 
 ### VMs
 
-`nix/vm.nix` defines two VMs:
+`nix/vm.nix` defines two VM pairs:
 
-- `airgap`: hostname `airgap`, isolated network, SSH forwarded to host port `13964`.
-- `client`: hostname `client`, full internet access, SSH forwarded to host port `13965`.
+- `airgap` + `client`: the existing isolated build target and networked client.
+- `proxy` + `server`: the user-proxy test pair. `proxy` has full internet access and runs Squid on port `3128`; SSH is forwarded to `13968` and Squid is exposed on host port `13966`. `server` is forwarded to `13967` and can reach the proxy through an explicit QEMU guest-forward at `10.0.2.100:13966`, while its firewall rejects other outbound traffic. `server` has only the `test` user, matching the other VMs. That user's login environment gets `http_proxy`/`https_proxy`; the system environment (including nix-daemon) does not.
 
 Prepare shared SSH key from repository root:
 
@@ -207,7 +207,17 @@ cd vm
 nix run ..#nixosConfigurations.client.config.system.build.vm
 ```
 
-Both VMs use `useBootLoader = true` and a 20 GiB root image. `boot.growPartition`
+```sh
+cd vm
+nix run ..#nixosConfigurations.proxy.config.system.build.vm
+```
+
+```sh
+cd vm
+nix run ..#nixosConfigurations.server.config.system.build.vm
+```
+
+All 4 VMs use `useBootLoader = true` and a 20 GiB root image. `boot.growPartition`
 expands the backing image's root partition and filesystem on first boot. Restart existing
 VMs with the new build; delete old qcow files only if they predate the 20 GiB image.
 
@@ -220,7 +230,53 @@ From `vm/`, connect using aliases in `ssh_config`:
 ```sh
 ssh -F ssh_config airgap
 ssh -F ssh_config client
+ssh -F ssh_config proxy
+ssh -F ssh_config server
 ```
+
+#### Test the user-proxy/local-store workflow
+
+Start `proxy` and `server` in separate terminals. The proxy VM has internet access and
+runs Squid; the server VM can reach the proxy but its firewall rejects other outbound
+traffic. On the server, only `test`'s login shell gets proxy variables—the system
+environment used by nix-daemon does not.
+
+Log in as `test` (from the host, in `vm/`):
+
+```sh
+ssh -F ssh_config server
+```
+
+Check the user environment and proxy path:
+
+```sh
+printf '%s\\n' "$http_proxy" "$https_proxy"
+curl -I https://cache.nixos.org
+```
+
+The proxy URL should be `http://10.0.2.100:13966`. A request bypassing the proxy should
+fail, confirming that the server cannot reach the network directly:
+
+```sh
+curl --noproxy '*' --connect-timeout 5 -I https://cache.nixos.org
+```
+
+From `test`'s shell, run nix-airgap against the server itself. The local store is a
+user-owned staging store; with `localhost` plus `--local-store`, nix-airgap copies into
+the normal daemon-backed store and builds directly, without SSH:
+
+```sh
+cd /work
+mkdir -p "$HOME/nix-airgap-local-store"
+nix-airgap .#default localhost \
+  --local-store "local?root=$HOME/nix-airgap-local-store" \
+  --show-cache-frontier --show-fod-frontier
+```
+
+This exercises cache probing with `test`'s proxy environment, cache-path downloads into
+`local?root=...`, and the subsequent copy into the normal store. A `--dry-run` is useful
+for checking the probe/frontier, but does not exercise the local-store downloads or
+transfer.
 
 The shared `airgap` SSH alias works from both host and client: host connections use
 `127.0.0.1:13964`; client connections use the host gateway at `10.0.2.2:13964`.
