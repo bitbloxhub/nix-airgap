@@ -16,6 +16,7 @@ import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import cast
+from urllib.parse import parse_qs
 
 import httpx
 
@@ -84,31 +85,46 @@ async def probe_batch(paths: list[str], caches: list[str]) -> dict[str, str | No
 	}
 
 
+def local_store_root(store: str) -> Path:
+	if not store.startswith("local?") or "#" in store:
+		raise ValueError("--local-store must be local?root=<absolute-path>")
+	params = parse_qs(store.removeprefix("local?"), keep_blank_values=True, strict_parsing=True)
+	if set(params) != {"root"} or len(params["root"]) != 1:
+		raise ValueError("--local-store must be local?root=<absolute-path>")
+	root = Path(params["root"][0]).expanduser()
+	if not root.is_absolute():
+		raise ValueError("--local-store root must be an absolute path")
+	return root
+
+
 async def add_fods(
 	fods: list[str],
 	fod_specs: dict[str, tuple[str, str, str]],
-	remote_store: str,
+	remote_store: str | None,
+	source_store_root: Path | None = None,
 ) -> None:
 	semaphore = asyncio.Semaphore(FOD_ADD_CONCURRENCY)
 
 	async def add_fod(fod: str) -> None:
 		mode, hash_algo, name = fod_specs[fod]
+		physical_path = (
+			source_store_root / "nix" / "store" / Path(fod).name if source_store_root else Path(fod)
+		)
+		command = [
+			"nix",
+			"--extra-experimental-features",
+			"nix-command flakes",
+			"store",
+			"add",
+		]
+		if remote_store:
+			command.extend(["--store", remote_store])
+		command.extend(
+			["--mode", mode, "--hash-algo", hash_algo, "--name", name, str(physical_path)]
+		)
 		async with semaphore:
 			process = await asyncio.create_subprocess_exec(
-				"nix",
-				"--extra-experimental-features",
-				"nix-command flakes",
-				"store",
-				"add",
-				"--store",
-				remote_store,
-				"--mode",
-				mode,
-				"--hash-algo",
-				hash_algo,
-				"--name",
-				name,
-				fod,
+				*command,
 				stdout=asyncio.subprocess.PIPE,
 			)
 			stdout, _ = await process.communicate()
@@ -121,12 +137,22 @@ async def add_fods(
 	await asyncio.gather(*(add_fod(fod) for fod in fods))
 
 
-def fod_metadata(fods: list[str]) -> dict[str, dict[str, object] | None]:
+def fod_metadata(fods: list[str], store: str | None = None) -> dict[str, dict[str, object] | None]:
 	if not fods:
 		return {}
 	return cast(
 		dict[str, dict[str, object] | None],
-		json.loads(run("nix", "path-info", "--json", "--json-format", "1", *fods)),
+		json.loads(
+			run(
+				"nix",
+				"path-info",
+				*(["--store", store] if store else []),
+				"--json",
+				"--json-format",
+				"1",
+				*fods,
+			)
+		),
 	)
 
 
@@ -143,17 +169,33 @@ def split_fods_by_metadata(
 	return copyable, broken
 
 
-def copy_paths_to_media(paths: list[str], media_cache: Path) -> None:
+def copy_paths(
+	paths: list[str],
+	*,
+	target: str | None = None,
+	source: str | None = None,
+	no_recursive: bool = False,
+	no_check_sigs: bool = False,
+) -> None:
 	if not paths:
 		return
 	run(
 		"nix",
 		"copy",
-		"--no-check-sigs",
-		"--to",
-		f"file://{media_cache}",
+		*(["--no-recursive"] if no_recursive else []),
+		*(["--no-check-sigs"] if no_check_sigs else []),
+		*(["--from", source] if source else []),
+		*(["--to", target] if target else []),
 		"--stdin",
 		stdin="\n".join(paths) + "\n",
+	)
+
+
+def copy_paths_to_media(paths: list[str], media_cache: Path) -> None:
+	copy_paths(
+		paths,
+		target=f"file://{media_cache}",
+		no_check_sigs=True,
 	)
 
 
@@ -192,16 +234,7 @@ def export_media(
 		paths = [line.split("\t", 1)[1] for line in cache_frontier if line.startswith(f"{cache}\t")]
 		if paths:
 			print(f"==> Exporting trusted-cache frontier: {cache}")
-			run(
-				"nix",
-				"copy",
-				"--from",
-				cache,
-				"--to",
-				f"file://{media_cache}",
-				"--stdin",
-				stdin="\n".join(paths) + "\n",
-			)
+			copy_paths(paths, source=cache, target=f"file://{media_cache}")
 	print("==> Exporting derivation/source closure")
 	copy_paths_to_media(unique(list(source_closure)), media_cache)
 	manifest = {
@@ -242,14 +275,7 @@ def import_media(media: str) -> None:
 	):
 		raise RuntimeError("invalid media manifest")
 	print("==> Importing media store paths")
-	run(
-		"nix",
-		"copy",
-		"--from",
-		f"file://{media_cache}",
-		"--stdin",
-		stdin="\n".join(paths) + "\n",
-	)
+	copy_paths(paths, source=f"file://{media_cache}")
 	print("==> Building on air-gapped machine")
 	result = run("nix", "build", "--no-substitute", "--no-link", f"{root_drv}^*")
 	print(result, end="")
@@ -262,6 +288,12 @@ def _main() -> None:
 	media_group = parser.add_mutually_exclusive_group()
 	media_group.add_argument("--export-media", metavar="PATH")
 	media_group.add_argument("--import-media", metavar="PATH")
+	parser.add_argument(
+		"--local-store",
+		metavar="STORE-URL",
+		default=None,
+		help="Optional source store for connected-side downloads, e.g. local?root=/path",
+	)
 	parser.add_argument(
 		"--trusted-cache",
 		action="append",
@@ -304,6 +336,12 @@ def _main() -> None:
 		parser.error("--export-media requires INSTALLABLE and no SSH_HOST")
 	if args.import_media and (args.installable or args.ssh_host):
 		parser.error("--import-media takes no INSTALLABLE or SSH_HOST")
+	if args.local_store and (args.export_media or args.import_media):
+		parser.error("--local-store is not supported with media mode")
+	try:
+		source_store_root = local_store_root(args.local_store) if args.local_store else None
+	except ValueError as error:
+		parser.error(str(error))
 	if (
 		not args.export_media
 		and not args.import_media
@@ -328,24 +366,28 @@ def _main() -> None:
 		ssh_config = str(Path(ssh_config).resolve())
 		ssh_command.extend(["-F", ssh_config])
 		os.environ["NIX_SSHOPTS"] = f"-F {ssh_config}"
-	remote_store = f"ssh-ng://{args.ssh_host}" if args.ssh_host else None
-	if args.ssh_host:
+	local_target = args.local_store is not None and args.ssh_host == "localhost"
+	remote_store = f"ssh-ng://{args.ssh_host}" if args.ssh_host and not local_target else None
+	if args.ssh_host and not local_target:
 		ssh_command.append(args.ssh_host)
 
 	with tempfile.TemporaryDirectory(prefix="nix-airgap-") as tmp_name:
 		tmp = Path(tmp_name)
-		if not args.dry_run and not args.export_media:
+		if not args.dry_run and not args.export_media and not local_target:
 			print("==> Checking SSH")
 			subprocess.run([*ssh_command, "true"], check=True)
 
 		print("==> Evaluating")
-		derivations = json.loads(run("nix", "derivation", "show", "-r", args.installable))[
-			"derivations"
-		]
+		store_args = ["--store", args.local_store] if args.local_store else []
+		if args.local_store and args.installable.endswith(".drv"):
+			copy_paths([args.installable], target=args.local_store)
+		derivations = json.loads(
+			run("nix", *store_args, "derivation", "show", "-r", args.installable)
+		)["derivations"]
 		drv = (
 			args.installable
 			if args.installable.endswith(".drv")
-			else run("nix", "path-info", "--derivation", args.installable).strip()
+			else run("nix", *store_args, "path-info", "--derivation", args.installable).strip()
 		)
 		root = Path(drv).name
 		print(f"    drv: {drv}")
@@ -413,7 +455,7 @@ def _main() -> None:
 		source_closure = {f"/nix/store/{node}" for node in derivations}
 		if source_inputs:
 			source_closure.update(
-				run("nix", "path-info", "--recursive", *source_inputs).splitlines()
+				run("nix", *store_args, "path-info", "--recursive", *source_inputs).splitlines()
 			)
 
 		print("==> Transfer plan")
@@ -458,12 +500,13 @@ def _main() -> None:
 			run(
 				"nix",
 				"build",
+				*(["--store", args.local_store] if args.local_store else []),
 				"--out-link",
 				str(tmp / "fod-root"),
 				*(f"{fod_drv}^*" for fod_drv in fod_drvs),
 			)
 		if fods:
-			fod_info = fod_metadata(fods)
+			fod_info = fod_metadata(fods, args.local_store)
 			copyable_fods, broken_fods = split_fods_by_metadata(fod_info)
 			if args.show_fod_frontier:
 				print("    FOD paths:")
@@ -475,70 +518,83 @@ def _main() -> None:
 					print(f"      {status:<10} {fod}")
 			if copyable_fods:
 				print("==> Copying FODs")
-				run(
-					"nix",
-					"copy",
-					"--no-recursive",
-					"--to",
-					remote_store,
-					"--stdin",
-					stdin="\n".join(copyable_fods) + "\n",
+				copy_paths(
+					copyable_fods,
+					target=remote_store,
+					source=args.local_store,
+					no_recursive=True,
 				)
+
 			if broken_fods:
 				# Don't nix copy broken FODs: local metadata may carry an
 				# untrusted signature and ca = null. Re-add bytes to remote
 				# store from .drv content-addressing metadata instead.
 				print("==> Adding broken FODs to remote store")
-				asyncio.run(add_fods(broken_fods, fod_specs, remote_store))
+				asyncio.run(
+					add_fods(
+						broken_fods,
+						fod_specs,
+						remote_store,
+						source_store_root,
+					)
+				)
 		for cache in unique([line.split("\t", 1)[0] for line in cache_frontier]):
 			paths = [
 				line.split("\t", 1)[1] for line in cache_frontier if line.startswith(f"{cache}\t")
 			]
 			if paths:
 				print(f"==> Copying trusted-cache frontier: {cache}")
-				run(
-					"nix",
-					"copy",
-					"--from",
-					cache,
-					"--to",
-					remote_store,
-					"--stdin",
-					stdin="\n".join(paths) + "\n",
-				)
+				if args.local_store:
+					copy_paths(paths, source=cache, target=args.local_store)
+					copy_paths(paths, source=args.local_store, target=remote_store)
+				else:
+					copy_paths(paths, source=cache, target=remote_store)
 
 		print("==> Copying derivation/source closure")
-		run(
-			"nix",
-			"copy",
-			"--no-recursive",
-			"--to",
-			remote_store,
-			"--stdin",
-			stdin="\n".join(unique(list(source_closure))) + "\n",
+		copy_paths(
+			unique(list(source_closure)),
+			target=remote_store,
+			source=args.local_store,
+			no_recursive=True,
 		)
 
 		print("==> Building on airgapped machine")
-		remote_build_flags = (
-			["--out-link", shlex.quote(args.remote_out_link)]
-			if args.remote_out_link
-			else ["--no-link"]
+		build_flags = (
+			["--out-link", args.remote_out_link] if args.remote_out_link else ["--no-link"]
 		)
-		result = subprocess.run(
-			[
-				*ssh_command,
+		if local_target:
+			result = run(
 				"nix",
-				"--extra-experimental-features",
-				shlex.quote("nix-command flakes"),
 				"build",
-				*remote_build_flags,
+				"--no-substitute",
+				"--print-out-paths",
+				*build_flags,
 				f"{drv}^*",
-			],
-			check=True,
-			text=True,
-			stdout=subprocess.PIPE,
-		)
-		print(result.stdout, end="")
+			)
+		else:
+			remote_build_flags = (
+				["--out-link", shlex.quote(args.remote_out_link)]
+				if args.remote_out_link
+				else ["--no-link"]
+			)
+			result = subprocess.run(
+				[
+					*ssh_command,
+					"nix",
+					"--extra-experimental-features",
+					shlex.quote("nix-command flakes"),
+					"build",
+					"--no-substitute",
+					"--print-out-paths",
+					*remote_build_flags,
+					f"{drv}^*",
+				],
+				check=True,
+				text=True,
+				stdout=subprocess.PIPE,
+			)
+			result = result.stdout
+		print(result, end="")
 
 
 def main() -> None:
